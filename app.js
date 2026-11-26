@@ -1,5 +1,6 @@
 import { SUITS, SHAKE_COST, PASS_ACTION, rankName, currentPlayer, closedCount, createGame, applyAction, publicView, chooseBotAction, seededRandom, restoreGame } from './engine.js';
 import { cardSVG, cardBack, suitIcon } from './cards.js';
+import { mountRecap } from './recap.js';
 
 const root = document.querySelector('#app');
 const dialog = document.querySelector('#dialog');
@@ -25,7 +26,8 @@ const defaultSeats = [
   { id: 'p4', name: 'Robin', controller: 'bot', difficulty: 'tactical' },
 ];
 let config = { seats: structuredClone(defaultSeats.slice(0, 3)), pace: 1300 };
-let game = null, selected = null, sellQuantity = 1, paused = false, botTimer = null, botWorker = null, resultTimer = null;
+let game = null, selected = null, paused = false, botTimer = null, botWorker = null, resultTimer = null;
+const saleRanks = new Set();
 let dialogMode = null, draft = null, storageOK = true, lockUntil = 0, recentSuit = null;
 let resumeNotice = false;
 
@@ -62,6 +64,12 @@ function playerName(id, s = state()) { return s.players.find(p => p.id === id)?.
 function eventHTML(event, details = false) {
   const name = `<strong>${escape(playerName(event.playerId))}</strong>`;
   const suit = SUITS[event.suit]?.name;
+  if (details && (event.kind === 'buy' || event.kind === 'sell')) {
+    const verb = event.kind === 'buy' ? 'bought' : 'sold';
+    const count = event.quantity;
+    const price = `<strong>${event.price}</strong> ${event.price === 1 ? 'coin' : 'coins'}`;
+    return `${name} ${verb} ${count} ${count === 1 ? 'share' : 'shares'} in ${suit} at ${price}${count > 1 ? ` each (${count * event.price} total)` : ''}.`;
+  }
   if (event.kind === 'buy') return `${name} bought ${suit} for <strong>${event.price}</strong>.`;
   if (event.kind === 'sell') return `${name} sold ${event.quantity > 1 ? `${event.quantity} ` : ''}${suit} for <strong>${event.quantity * event.price}</strong>.`;
   if (event.kind === 'shake') return `${name} ${event.fee ? `paid <strong>${event.fee}</strong> to shake up` : 'shook up'} ${suit}.${event.choosing ? ' Choosing the new price.' : event.nextPrice ? ` Now <strong>${event.nextPrice}</strong>.` : ''}`;
@@ -103,14 +111,23 @@ function playerHTML(player, index) {
 function portfolioHTML() {
   const player = focusedPlayer();
   const yours = player.name === 'You';
-  const canSelect = game && !game.over;
-  return `<section class="portfolio" aria-label="${escape(player.name)}'s holdings"><div class="desk-heading"><h3>${yours ? 'Your holdings' : `${escape(player.name)}’s holdings`}</h3><span class="capacity">${player.holdings.length} / 3 shares</span></div>
+  const canSelect = isHumanTurn() && !game.pendingShake;
+  const heading = yours ? 'Your holdings' : `${escape(player.name)}’s holdings`;
+  return `<section class="portfolio" aria-label="${heading}"><div class="desk-heading"><h3>${heading}</h3><span class="capacity">${player.holdings.length} / 3 shares</span></div>
     <div class="holdings">${player.holdings.map(card => {
       const value = game?.pendingShake?.suit === card.suit ? 'price being chosen' : `worth ${state().markets[card.suit][0] || 0}`;
-      return `<button class="holding" data-market="${card.suit}" ${canSelect ? '' : 'disabled'} aria-label="${SUITS[card.suit].name} share, paid ${card.rank}, ${value}. Select market.">${cardSVG(card.suit, card.rank)}<span class="holding-meta">Paid ${card.rank} · ${value}</span></button>`;
+      const marked = selected === card.suit && saleRanks.has(card.rank);
+      return `<button id="holding-${card.suit}-${card.rank}" class="holding" data-action="select-holding" data-suit="${card.suit}" data-rank="${card.rank}" aria-pressed="${marked}" ${canSelect ? '' : 'disabled'} aria-label="${rankName(card.rank)} of ${SUITS[card.suit].name}, paid ${card.rank}, ${value}">${cardSVG(card.suit, card.rank)}${marked ? `<span class="holding-check" aria-hidden="true">${icon('check', 13)}</span>` : ''}<span class="holding-meta">Paid ${card.rank}<br>${value}</span></button>`;
     }).join('')}${Array.from({ length: 3 - player.holdings.length }, () => `<div class="holding-slot" aria-hidden="true">${suitIcon(0, 20)}</div>`).join('')}</div>
-    <p class="portfolio-note">${game?.over ? 'All shares have been settled.' : !player.holdings.length ? 'A good position starts with one card.' : 'Each share sells at its suit’s current price.'}</p>
+    <p class="portfolio-note">${game?.over ? 'All shares have been settled.' : !player.holdings.length ? 'A good position starts with one card.' : canSelect ? 'Select cards of one suit, then press Sell.' : 'Each share sells at its suit’s current price.'}</p>
   </section>`;
+}
+
+function sellButtonHTML() {
+  const count = saleRanks.size;
+  const label = count ? `Sell ${count} ${count === 1 ? 'card' : 'cards'}` : 'Sell';
+  const hint = count ? `Receive ${count * game.markets[selected][0]} coins` : 'Select cards to sell';
+  return `<button id="sell-button" class="trade-button" data-action="sell" ${count ? '' : 'disabled'}><strong>${label}</strong><span>${hint}</span></button>`;
 }
 
 function actionHTML() {
@@ -124,14 +141,12 @@ function actionHTML() {
   const player = currentPlayer(game);
   if (game.pendingShake) return arrangementHTML(player);
   if (player.controller === 'bot') return `<section class="action-panel"><div class="action-eyebrow">${escape(player.name)}’s turn<span class="thinking" aria-hidden="true"><i></i><i></i><i></i></span></div><h3>Reading the market.</h3><p class="action-description">Watch the next prices. A good opening for someone else might become yours.</p><div class="lobby-actions"><button class="button ghost" data-action="pause">${icon('pause')}Pause the table</button></div>${passControlsHTML()}</section>`;
-  if (selected === null) return `<section class="action-panel"><div class="action-eyebrow"><span class="turn-dot"></span>${player.name === 'You' ? 'Your turn' : `${escape(player.name)}’s turn`}</div><h3>Where’s your next move?</h3><p class="action-description">Choose a market to buy, sell, or shake up. Or pass and keep your position.</p><div class="actions"><button class="trade-button buy" disabled><strong>Buy</strong><span>Select a market</span></button><button class="trade-button" disabled><strong>Sell</strong><span>Select a market</span></button><button class="trade-button" disabled><strong>Shake up</strong><span>Select a market</span></button></div>${passControlsHTML()}</section>`;
+  if (selected === null) return `<section class="action-panel"><div class="action-eyebrow"><span class="turn-dot"></span>${player.name === 'You' ? 'Your turn' : `${escape(player.name)}’s turn`}</div><h3>Where’s your next move?</h3><p class="action-description">Choose a market to buy or shake up. Select cards from your holdings to sell.</p><div class="actions"><button class="trade-button buy" disabled><strong>Buy</strong><span>Select a market</span></button>${sellButtonHTML()}<button class="trade-button" disabled><strong>Shake up</strong><span>Select a market</span></button></div>${passControlsHTML()}</section>`;
   const market = game.markets[selected], price = market[0];
-  const held = player.holdings.filter(c => c.suit === selected).length;
-  sellQuantity = Math.min(Math.max(1, sellQuantity), held || 1);
   const buyReason = player.holdings.length >= 3 ? 'Portfolio full' : player.cash < price ? 'Not enough cash' : `Pay ${price} coins`;
   return `<section class="action-panel"><div class="action-eyebrow"><span class="turn-dot"></span>${player.name === 'You' ? 'Your turn' : `${escape(player.name)}’s turn`} · ${player.cash} coins available</div><h3>Trade ${SUITS[selected].name}.</h3><p class="action-description">${market.length === 1 ? `Moving the last card closes ${SUITS[selected].name}. Remaining shares pay ${price}.` : `Buying or selling moves the price to ${market[1]}. ${market.length > 2 ? 'Shake up lets you arrange the next two prices.' : 'Only one price will remain; Shake up has no order to choose.'}`}</p>
-    <div class="actions"><button id="buy-button" class="trade-button buy" data-action="buy" ${player.holdings.length >= 3 || player.cash < price ? 'disabled' : ''}><strong>Buy</strong><span>${buyReason}</span></button><button id="sell-button" class="trade-button" data-action="sell" ${!held ? 'disabled' : ''}><strong>Sell${held ? ` ${sellQuantity}` : ''}</strong><span>${held ? `Receive ${price * sellQuantity} coins` : 'No shares held'}</span></button><button id="shake-button" class="trade-button" data-action="shake" ${player.cash < SHAKE_COST ? 'disabled' : ''} aria-label="Shake up ${SUITS[selected].name}. Pay ${SHAKE_COST} coins before revealing the card.${market.length === 1 ? ' Closes this market.' : ''}"><strong>Shake up</strong><span>${player.cash < SHAKE_COST ? `Need ${SHAKE_COST} coins` : `Pay ${SHAKE_COST} coins`}</span></button></div>
-    <div class="action-detail"><span>${market.length === 1 && closedCount(game) === 2 ? 'Moving this market ends the game.' : 'One move. Then the next player.'}</span>${held > 1 ? `<label class="quantity-control">Sell quantity<select id="sell-quantity" aria-label="Number of shares to sell">${Array.from({ length: held }, (_, i) => `<option value="${i + 1}" ${i + 1 === sellQuantity ? 'selected' : ''}>${i + 1}</option>`).join('')}</select></label>` : ''}</div>
+    <div class="actions"><button id="buy-button" class="trade-button buy" data-action="buy" ${player.holdings.length >= 3 || player.cash < price ? 'disabled' : ''}><strong>Buy</strong><span>${buyReason}</span></button>${sellButtonHTML()}<button id="shake-button" class="trade-button" data-action="shake" ${player.cash < SHAKE_COST ? 'disabled' : ''} aria-label="Shake up ${SUITS[selected].name}. Pay ${SHAKE_COST} coins before revealing the card.${market.length === 1 ? ' Closes this market.' : ''}"><strong>Shake up</strong><span>${player.cash < SHAKE_COST ? `Need ${SHAKE_COST} coins` : `Pay ${SHAKE_COST} coins`}</span></button></div>
+    <p class="action-detail">${market.length === 1 && closedCount(game) === 2 ? 'Moving this market ends the game.' : 'One move. Then the next player.'}</p>
   ${passControlsHTML()}</section>`;
 }
 
@@ -153,7 +168,7 @@ function passControlsHTML() {
 function render() {
   const focusId = root.contains(document.activeElement) ? document.activeElement.id : null;
   const s = state();
-  if (selected !== null && !s.markets[selected]?.length) selected = null;
+  if (selected !== null && !s.markets[selected]?.length) selectMarket(null);
   const active = currentPlayer(s), closed = closedCount(s);
   const log = s.log.slice(-3).reverse();
   root.innerHTML = `<main class="shell">
@@ -212,6 +227,7 @@ function perform(action) {
   try {
     const beforeLength = game.log.length;
     game = applyAction(game, action);
+    saleRanks.clear();
     recentSuit = action.kind === 'pass' ? game.log.slice(beforeLength).find(e => e.kind === 'advance')?.moves.map(m => m.suit) ?? null : action.suit;
     resumeNotice = false;
     save(); render();
@@ -227,7 +243,7 @@ function startGame() {
   clearBot(); clearTimeout(resultTimer);
   const seed = crypto.getRandomValues(new Uint32Array(1))[0];
   game = createGame(config.seats, seed);
-  selected = null; paused = false; resumeNotice = false; recentSuit = null;
+  selectMarket(null); paused = false; resumeNotice = false; recentSuit = null;
   save(); render();
   announce(`A new table is dealt. ${currentPlayer(game).name} goes first.`);
   scheduleBot();
@@ -249,7 +265,7 @@ const modalTop = (title, description = '') => `<div class="dialog-top"><div><h2 
 function openRules() {
   modal(`${modalTop('A game of good timing.', 'Learn the table in a minute.')}<p class="rule-intro">Finish with the most coins.</p>
     <div class="rule-item"><strong>Read the cards</strong><p>Each suit is a market. The large card is its price now; the smaller card is its next price. Aces are 1. Jacks, Queens, and Kings are 11, 12, and 13.</p></div>
-    <div class="rule-item"><strong>Take one action</strong><p><b>Buy:</b> pay the current price and keep the card as a share.<br><b>Sell:</b> sell one or more shares of one suit at its current price.<br><b>Shake up:</b> pay ${SHAKE_COST} coins to discard the current price and arrange the next two cards.<br><b>Pass:</b> take no trade and keep your cash and shares.</p></div>
+    <div class="rule-item"><strong>Take one action</strong><p><b>Buy:</b> pay the current price and keep the card as a share.<br><b>Sell:</b> select one or more cards of one suit in your holdings, then press Sell. Each earns that suit’s current price.<br><b>Shake up:</b> pay ${SHAKE_COST} coins to discard the current price and arrange the next two cards.<br><b>Pass:</b> take no trade and keep your cash and shares.</p></div>
     <div class="rule-item"><strong>Trades move the market</strong><p>Buying takes the current-price card. Selling discards it. The next price becomes current. You can hold at most three shares.</p></div>
     <div class="rule-item"><strong>Shake up the forecast</strong><p>Pay ${SHAKE_COST} coins before the new card is revealed. Discard Now, then choose which of the next two cards becomes Now; the other becomes Next. This finishes your turn. You can trade that suit normally on a later turn. With only one card left after the discard, it becomes Now automatically. With none left, the market closes. The fee still applies.</p></div>
     <div class="rule-item"><strong>Wait for your opening</strong><p>Passing ends your turn without changing prices. If everyone passes consecutively, every open market advances once. Buying, selling, or shaking resets the pass count. You can act normally on your next turn.</p></div>
@@ -285,18 +301,26 @@ function openResults() {
   const ranked = [...game.players].sort((a, b) => b.cash - a.cash);
   const tied = ranked.filter(p => p.cash === ranked[0].cash);
   const title = tied.length > 1 ? 'A shared victory.' : ranked[0].name === 'You' ? 'You called it.' : `${escape(ranked[0].name)} takes the table.`;
-  modal(`<div style="display:flex;justify-content:flex-end"><button class="icon-button" data-action="close-dialog" aria-label="Close results">${icon('close')}</button></div><div class="results-symbol">${icon('trophy', 40)}</div><div class="result-intro"><h2 id="dialog-title">${title}</h2><p>${game.turn} moves. All shares settled.</p></div>${ranked.map(p => `<div class="result-row ${p.cash === ranked[0].cash ? 'winner' : ''}"><div class="result-name"><span class="avatar">${escape(p.name[0])}</span><span>${escape(p.name)}${p.cash === ranked[0].cash ? ' <span aria-label="winner">♛</span>' : ''}</span></div><div class="result-money"><strong>${p.cash}</strong> coins<small>${p.cash - p.startCash >= 0 ? '+' : ''}${p.cash - p.startCash} from the opening bell</small></div></div>`).join('')}<div class="dialog-bottom"><button class="button ghost" data-action="close-dialog">Review the table</button><button class="button primary" data-action="again">Play again</button></div>`, 'results');
+  modal(`<div style="display:flex;justify-content:flex-end"><button class="icon-button" data-action="close-dialog" aria-label="Close results">${icon('close')}</button></div><div class="results-symbol">${icon('trophy', 40)}</div><div class="result-intro"><h2 id="dialog-title">${title}</h2><p>${game.turn} moves. All shares settled.</p></div>
+    ${ranked.map(p => `<div class="result-row ${p.cash === ranked[0].cash ? 'winner' : ''}"><div class="result-name"><span class="avatar">${escape(p.name[0])}</span><span>${escape(p.name)}${p.cash === ranked[0].cash ? ' <span aria-label="winner">♛</span>' : ''}</span></div><div class="result-money"><strong>${p.cash}</strong> coins<small>${p.cash - p.startCash >= 0 ? '+' : ''}${p.cash - p.startCash} from the opening bell</small></div></div>`).join('')}
+    <section class="game-recap" aria-label="Game history"></section>
+    <div class="dialog-bottom"><button class="button ghost" data-action="close-dialog">Review the table</button><button class="button primary" data-action="again">Play again</button></div>`, 'results');
+  mountRecap(dialog.querySelector('.game-recap'), game, event => eventHTML(event, true));
 }
 function openHistory() {
   const s = state();
   modal(`${modalTop('The trade ledger.', 'Every move, from the opening deal to now.')}<details class="rules-more"><summary>Inspect discarded cards</summary>${SUITS.map((suit, i) => `<div class="discard-row"><span class="discard-label">${suit.name}</span>${s.discarded.filter(c => c.suit === i).sort((a, b) => a.rank - b.rank).map(c => `<span class="share-chip ${suit.color}">${rankName(c.rank)}${suit.symbol}</span>`).join('') || '<span>None yet</span>'}</div>`).join('')}</details><div class="history-list">${[...s.log].reverse().map(e => `<div class="history-item ${['close', 'end', 'advance'].includes(e.kind) ? 'settlement' : ''}"><span class="history-turn">${e.turn}</span><div>${eventHTML(e, true)}</div></div>`).join('') || '<p>No trades yet.</p>'}</div>`, 'history');
 }
 
+function selectMarket(suit) {
+  if (selected !== suit) saleRanks.clear();
+  selected = suit;
+}
+
 document.addEventListener('click', event => {
   const marketButton = event.target.closest('[data-market]');
   if (marketButton && game && !game.over) {
-    selected = Number(marketButton.dataset.market);
-    sellQuantity = currentPlayer(game).holdings.filter(c => c.suit === selected).length || 1;
+    selectMarket(Number(marketButton.dataset.market));
     recentSuit = null; render();
     if (window.matchMedia('(max-width:700px)').matches && isHumanTurn()) {
       document.querySelector('.action-panel').scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion:reduce)').matches ? 'instant' : 'smooth', block: 'nearest' });
@@ -308,6 +332,16 @@ document.addEventListener('click', event => {
   const control = event.target.closest('[data-action]');
   if (!control || control.disabled) return;
   const action = control.dataset.action;
+  if (action === 'select-holding') {
+    if (!isHumanTurn() || game.pendingShake) return;
+    const suit = Number(control.dataset.suit), rank = Number(control.dataset.rank);
+    if (!currentPlayer(game).holdings.some(card => card.suit === suit && card.rank === rank)) return;
+    selectMarket(suit);
+    if (saleRanks.has(rank)) saleRanks.delete(rank);
+    else saleRanks.add(rank);
+    render();
+    return;
+  }
   if (action === 'start') startGame();
   if (action === 'setup') openSetup();
   if (action === 'rules') openRules();
@@ -326,12 +360,11 @@ document.addEventListener('click', event => {
     perform(PASS_ACTION);
   }
   if (['buy', 'sell', 'shake'].includes(action) && isHumanTurn() && !game.pendingShake && selected !== null && Date.now() >= lockUntil) {
+    if (action === 'sell' && !saleRanks.size) return;
     lockUntil = Date.now() + 300;
-    perform({ kind: action, suit: selected, quantity: action === 'buy' ? 1 : action === 'sell' ? sellQuantity : 0 });
+    if (action === 'sell') perform({ kind: 'sell', suit: selected, quantity: saleRanks.size, ranks: [...saleRanks] });
+    else perform({ kind: action, suit: selected, quantity: action === 'buy' ? 1 : 0 });
   }
-});
-document.addEventListener('change', event => {
-  if (event.target.id === 'sell-quantity') { sellQuantity = Number(event.target.value); render(); }
 });
 dialog.addEventListener('submit', event => {
   if (event.target.id !== 'setup-form') return;

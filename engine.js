@@ -104,6 +104,16 @@ function finishTurn(state) {
   return state;
 }
 
+function sharesToSell(holdings, { suit, quantity, ranks }) {
+  const owned = holdings.filter(card => card.suit === suit);
+  // Bots and older quantity-only actions sell in acquisition order.
+  if (ranks === undefined) return owned.slice(0, quantity);
+  if (!Array.isArray(ranks) || ranks.length !== quantity) throw Error('Select the cards to sell.');
+  const sold = owned.filter(card => ranks.includes(card.rank));
+  if (sold.length !== quantity) throw Error('Choose different cards you hold in that suit.');
+  return sold;
+}
+
 export function applyAction(state, action) {
   if (!action || !legalActions(state).some(a => a.kind === action.kind && a.suit === action.suit && a.quantity === action.quantity && a.now === action.now)) {
     throw Error('That action is not available.');
@@ -157,14 +167,11 @@ export function applyAction(state, action) {
   } else {
     next.discarded.push({ suit: action.suit, rank: price });
     if (action.kind === 'sell') {
-      let quantity = action.quantity;
-      player.holdings = player.holdings.filter(card => {
-        if (card.suit !== action.suit || !quantity) return true;
-        next.discarded.push(card);
-        quantity--;
-        return false;
-      });
-      player.cash += price * action.quantity;
+      const sold = sharesToSell(player.holdings, action);
+      player.holdings = player.holdings.filter(card => !sold.includes(card));
+      next.discarded.push(...sold);
+      player.cash += price * sold.length;
+      if (action.ranks !== undefined) event.ranks = sold.map(card => card.rank);
     }
   }
   next.log.push(event);
