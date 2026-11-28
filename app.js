@@ -1,4 +1,4 @@
-import { SUITS, SHAKE_COST, PASS_ACTION, rankName, currentPlayer, closedCount, createGame, legalActions, applyAction, publicView, chooseBotAction, seededRandom, restoreGame } from './engine.js';
+import { SUITS, SHAKE_COST, CLOSING_FEE, closingPayout, PASS_ACTION, rankName, currentPlayer, closedCount, createGame, legalActions, applyAction, publicView, chooseBotAction, seededRandom, restoreGame } from './engine.js';
 import { cardSVG, cardBack, suitIcon } from './cards.js';
 import { mountRecap } from './recap.js';
 
@@ -82,7 +82,7 @@ function eventHTML(event, details = false) {
   if (event.kind === 'arrange') return `${name} set ${suit} to <strong>${event.now}</strong>, with <strong>${event.next}</strong> next.`;
   if (event.kind === 'pass') return `${name} passed. <strong>${event.streak} / ${state().players.length}</strong> in a row.`;
   if (event.kind === 'advance') return `<strong>Everyone passed.</strong> All open markets advanced.${details ? ' ' + event.moves.map(m => `${SUITS[m.suit].name}: ${m.to === null ? 'closed' : m.to}`).join('; ') + '.' : ''}`;
-  if (event.kind === 'close') return `<strong>${suit} closed at ${event.price}.</strong>${details ? payoutText(event.payouts) : ' Remaining shares paid out.'}`;
+  if (event.kind === 'close') return `<strong>${suit} closed at ${event.price}.</strong> Closing payout was ${coinAmount(event.payoutPrice ?? event.price)} per share.${details ? payoutText(event.payouts) : ''}`;
   return `<strong>The market is closed.</strong>${details ? payoutText(event.payouts) : ' All shares settled.'}`;
 }
 function payoutText(payouts) {
@@ -94,11 +94,14 @@ function marketHTML(market, suit) {
   const count = market.length;
   const active = game?.pendingShake ? game.pendingShake.suit === suit : selected === suit;
   const choosing = game?.pendingShake?.suit === suit;
-  const prices = choosing ? `Choosing the order of prices ${market[0]} and ${market[1]}` : count ? `Current price ${market[0]}, ${count > 1 ? `next price ${market[1]}` : 'last card'}, ${count} cards left` : `closed at ${state().closingPrices[suit]}`;
+  const lastClose = count ? null : state().log.findLast(event => event.kind === 'close' && event.suit === suit);
+  // Older tables paid the full quote on closures already recorded in their ledger.
+  const payout = count ? closingPayout(market[0]) : lastClose?.payoutPrice ?? state().closingPrices[suit];
+  const prices = choosing ? `Choosing the order of prices ${market[0]} and ${market[1]}` : count ? `Current price ${market[0]}, ${count > 1 ? `next price ${market[1]}` : `last card, unsold shares pay ${coinAmount(payout)} each`}, ${count} cards left` : `closed at ${state().closingPrices[suit]}, payout ${coinAmount(payout)} per share`;
   return `<button id="market-${suit}" class="market ${active ? 'selected' : ''} ${!count ? 'closed' : ''} ${recentSuit === suit || (Array.isArray(recentSuit) && recentSuit.includes(suit)) ? 'last-action' : ''}" data-market="${suit}" aria-pressed="${active}" aria-label="${name}. ${prices}. ${game && !game.over && count ? 'Select market.' : ''}" ${!count || !game || game.over ? 'disabled' : ''}>
     <div class="market-top"><span class="market-name ${color}">${suitIcon(suit)}${name}</span><span class="market-count ${count <= 3 && count ? 'near-close' : ''}">${choosing ? 'Arranging' : count ? `${count} left` : 'Closed'}</span></div>
     <div class="card-stage">${count ? `${count > 2 ? cardBack('deck-shadow') : ''}${count > 1 ? cardSVG(suit, market[1], 'next-card') : ''}${cardSVG(suit, market[0], 'current-card')}` : `<div class="closed-emblem">${suitIcon(suit, 30)}<span>Settled</span></div>`}</div>
-    ${count ? `<div class="price-row"><span class="price-block"><span class="price-label">${choosing ? 'Option 1' : 'Now'}</span><span class="price">${coin}${market[0]}</span></span>${count > 1 ? `<span class="price-block next-price"><span class="price-label">${choosing ? 'Option 2' : 'Next'}</span><span class="price">${coin}${market[1]}</span></span>` : '<span class="last-label">Closes when moved</span>'}</div>` : `<div class="closed-foot">Paid ${state().closingPrices[suit]} per share</div>`}
+    ${count ? `<div class="price-row"><span class="price-block"><span class="price-label">${choosing ? 'Option 1' : 'Now'}</span><span class="price">${coin}${market[0]}</span></span>${count > 1 ? `<span class="price-block next-price"><span class="price-label">${choosing ? 'Option 2' : 'Next'}</span><span class="price">${coin}${market[1]}</span></span>` : `<span class="last-label">At close<br><strong>${coinAmount(payout)}</strong></span>`}</div>` : `<div class="closed-foot">Paid ${coinAmount(payout)} per share</div>`}
     <div class="remaining-strip" aria-hidden="true">${Array.from({ length: 13 }, (_, i) => `<i class="${i < count ? 'live' : ''}"></i>`).join('')}</div>
   </button>`;
 }
@@ -165,7 +168,7 @@ function saleQuoteHTML() {
 
 function shakeDescription(market) {
   const fee = `Pay ${coinAmount(SHAKE_COST)} to discard the current price.`;
-  if (market?.length === 1) return `${fee} This closes ${SUITS[selected].name}${closedCount(game) === 2 ? ' and ends the game' : ''}. Remaining shares settle at ${coinAmount(market[0])} each.`;
+  if (market?.length === 1) return `${fee} This closes ${SUITS[selected].name}${closedCount(game) === 2 ? ' and ends the game' : ''}. Unsold shares pay ${coinAmount(closingPayout(market[0]))} each.`;
   if (market?.length === 2) return `${fee} The last card becomes the new price automatically.`;
   return `${fee} Reveal one more card, then choose which of the next two cards becomes the new price.`;
 }
@@ -184,7 +187,7 @@ function tradeControlsHTML() {
   const sellHint = canSell ? 'Confirm sale' : 'Select cards to sell';
   const shakeHint = confirming ? 'Press again to confirm' : `${canShake ? 'Pay' : 'Need'} ${coinAmount(SHAKE_COST)}`;
   const opensPicker = selected === null ? 'aria-haspopup="dialog"' : '';
-  const closing = human && market?.length === 1 ? `<p class="closing-note">Trading here closes ${SUITS[selected].name} at ${coinAmount(market[0])} per share.${closedCount(game) === 2 ? ' This ends the game.' : ''}</p>` : '';
+  const closing = human && market?.length === 1 ? `<p class="closing-note">This trade closes ${SUITS[selected].name}${closedCount(game) === 2 ? ' and ends the game' : ''}. Sell for ${coinAmount(market[0])} per share. Unsold shares pay ${coinAmount(closingPayout(market[0]))} each.</p>` : '';
   return `${closing}${human ? saleQuoteHTML() : ''}
     <div class="actions${canSell ? ' has-sale' : ''}">
       <button id="buy-button" class="trade-button buy" data-action="buy" ${opensPicker} ${human && canBuy ? '' : 'disabled'}><strong>Buy</strong><span>${buyHint}</span></button>
@@ -331,9 +334,9 @@ function openRules() {
     <div class="rule-item"><strong>Trades move the market</strong><p>Buying takes the current-price card. Selling discards it. The next price becomes current. You can hold at most three shares.</p></div>
     <div class="rule-item"><strong>Shake up the forecast</strong><p>Pay ${SHAKE_COST} coins before the new card is revealed. Discard Now, then choose which of the next two cards becomes Now; the other becomes Next. This finishes your turn. You can trade that suit normally on a later turn. With only one card left after the discard, it becomes Now automatically. With none left, the market closes. The fee still applies.</p></div>
     <div class="rule-item"><strong>Wait for your opening</strong><p>Passing ends your turn without changing prices. If everyone passes consecutively, every open market advances once. Buying, selling, or shaking resets the pass count. You can act normally on your next turn.</p></div>
-    <div class="rule-example">Buy a 3♠ for 3 coins. If spades later show a Jack, that share sells for 11. But someone else might use the 11 before your turn comes back.</div>
-    <div class="rule-item"><strong>Know when to get out</strong><p>When a market’s last card is removed, it closes. Remaining shares automatically pay that last price. The third closure ends the game immediately; all other shares pay their current price. After everyone passes, all markets advance and all closures resolve before checking the ending. Most coins wins. Ties share the win.</p></div>
-    <details class="rules-more"><summary>A few table details</summary><p>The starting seat is chosen randomly. In turn order, players begin with 20, 22, 23, 24, and 25 coins to balance the opening advantage.</p><p>Each suit is a shuffled A–K pile, used once. Cards in holdings or discards never return. Shake up rearranges only the two revealed cards; it does not shuffle the pile.</p><p>All holdings and discards are public. Open the trade history to inspect discarded cards. Bots plan through possible replies before their next turn. They can count known cards, but never see the hidden draw order.</p><p>Human players share this device. There are no secret hands, so you can pass it around. Your current game is saved in this browser, including an unfinished Shake up. Once paid, its fee cannot be refunded.</p><p>When selling several shares, the market advances just once. Sold shares are paid only once, including when your sale closes a market. Buying the very last card refunds the purchase price through settlement. Shaking that card away still costs ${SHAKE_COST} coins.</p></details>
+    <div class="rule-item"><strong>Know when to get out</strong><p>When a market runs out of cards, each unsold share pays the last price minus ${CLOSING_FEE} coins, to a minimum of zero. The third closure ends the game. Shares in any market still open pay its full current price. If everyone passed, advance every market and resolve all closures first. Most coins wins. Ties share the win.</p></div>
+    <div class="rule-example">If the last Spade is a King and you hold two Spades, sell both for 26 coins. If someone closes Spades first, your two shares pay ${2 * closingPayout(13)} coins.</div>
+    <details class="rules-more"><summary>A few table details</summary><p>The starting seat is chosen randomly. In turn order, players begin with 20, 22, 23, 24, and 25 coins to balance the opening advantage.</p><p>Each suit is a shuffled A–K pile, used once. Cards in holdings or discards never return. Shake up rearranges only the two revealed cards; it does not shuffle the pile.</p><p>All holdings and discards are public. Open the trade history to inspect discarded cards. Bots plan through possible replies before their next turn. They can count known cards, but never see the hidden draw order.</p><p>Human players share this device. There are no secret hands, so you can pass it around. Your current game is saved in this browser, including an unfinished Shake up. Once paid, its fee cannot be refunded.</p><p>When selling several shares, the market advances just once. Every share you sell earns the full quote, even on the last card. Buying the last card costs the full quote and immediately pays the reduced closing payout on every share you now hold in that suit, including the one you just bought.</p></details>
     <div class="dialog-bottom"><button class="button primary" data-action="close-dialog">Got it</button></div>`, 'rules');
 }
 
@@ -381,7 +384,8 @@ function openMarketPicker(kind, choices) {
   const options = game.markets.map((market, suit) => {
     const available = choices.some(action => action.suit === suit);
     const price = market.length ? coinAmount(market[0]) : 'Closed';
-    return `<button class="market-choice" data-action="pick-market" data-suit="${suit}" ${available ? '' : 'disabled'}><strong><span class="${SUITS[suit].color}">${suitIcon(suit)}</span>${SUITS[suit].name}</strong><span>${price}</span></button>`;
+    const lastCard = market.length === 1 ? `<small>Last card · ${coinAmount(closingPayout(market[0]))} per share at close</small>` : '';
+    return `<button class="market-choice" data-action="pick-market" data-suit="${suit}" ${available ? '' : 'disabled'}><strong><span class="${SUITS[suit].color}">${suitIcon(suit)}</span>${SUITS[suit].name}</strong><span>${price}</span>${lastCard}</button>`;
   }).join('');
   modal(`${modalTop(title, description)}<div class="market-choices">${options}</div>`, kind + '-market');
 }

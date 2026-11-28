@@ -1,4 +1,4 @@
-// Last Call v0.4: paid, two-stage Shake. Bots receive publicView only.
+// Last Call rules. Bots receive publicView only.
 export const SUITS = [
   { name: 'Spades', symbol: '♠', color: 'black' },
   { name: 'Hearts', symbol: '♥', color: 'red' },
@@ -7,6 +7,8 @@ export const SUITS = [
 ];
 export const STARTING_CASH = [20, 22, 23, 24, 25];
 export const SHAKE_COST = 5;
+export const CLOSING_FEE = 3;
+export const closingPayout = quote => Math.max(0, quote - CLOSING_FEE);
 export const PASS_ACTION = Object.freeze({ kind: 'pass', suit: -1, quantity: 0 });
 export const rankName = rank => ({ 1: 'A', 11: 'J', 12: 'Q', 13: 'K' }[rank] || String(rank));
 export const currentPlayer = state => state.players[state.turn % state.players.length];
@@ -90,8 +92,9 @@ function settle(state, suit, settlementPrice) {
 }
 
 function closeMarket(state, suit, price) {
+  const payoutPrice = closingPayout(price);
   state.closingPrices[suit] = price;
-  state.log.push({ kind: 'close', turn: state.turn + 1, suit, price, payouts: settle(state, suit, price) });
+  state.log.push({ kind: 'close', turn: state.turn + 1, suit, price, payoutPrice, payouts: settle(state, suit, payoutPrice) });
 }
 
 function finishTurn(state) {
@@ -202,10 +205,11 @@ export function botScores(view, difficulty = 'tactical') {
   const old = [], advanced = [];
   for (const m of view.markets) {
     if (m.count === 0) { old.push(0); advanced.push(0); continue; }
-    if (m.count === 1) { old.push(m.current); advanced.push(0); continue; }
+    // An unsold share on the last card is exposed to the closing fee.
+    if (m.count === 1) { old.push(closingPayout(m.current)); advanced.push(0); continue; }
     const mean = m.unseenRanks.length ? m.unseenRanks.reduce((a, b) => a + b, 0) / m.unseenRanks.length : m.next;
     old.push(.25 * m.current + .25 * m.next + .5 * mean);
-    advanced.push(m.count === 2 ? m.next : .25 * m.next + .75 * mean);
+    advanced.push(m.count === 2 ? closingPayout(m.next) : .25 * m.next + .75 * mean);
   }
   const valueAt = values => view.players.map((player, p) => player.cash + counts[p].reduce((sum, count, s) => sum + count * values[s], 0));
   const utility = wealth => wealth[index] - (difficulty === 'relaxed' ? 0 : .5 * Math.max(...wealth.filter((_, p) => p !== index)));
@@ -226,9 +230,8 @@ export function botScores(view, difficulty = 'tactical') {
       const terminal = closed + closing.filter(Boolean).length >= 3;
       const values = !advances ? old : terminal ? view.markets.map(m => m.next || 0) : advanced;
       const wealth = view.players.map((player, p) => player.cash + counts[p].reduce((sum, count, s) =>
-        sum + count * (closing[s] ? view.markets[s].current : values[s]), 0));
-      const rival = Math.max(...wealth.filter((_, p) => p !== index));
-      return { action, score: wealth[index] - (difficulty === 'relaxed' ? 0 : .5 * rival) };
+        sum + count * (closing[s] ? closingPayout(view.markets[s].current) : values[s]), 0));
+      return { action, score: utility(wealth) };
     }
     const price = view.markets[suit].current;
     const closes = view.markets[suit].count === 1;
@@ -259,12 +262,10 @@ export function botScores(view, difficulty = 'tactical') {
         if (kind === 'buy') { cash -= price; shares[suit]++; }
         if (kind === 'sell') { cash += price * quantity; shares[suit] -= quantity; }
       }
-      if (closes) { cash += shares[suit] * price; shares[suit] = 0; }
+      if (closes) { cash += shares[suit] * closingPayout(price); shares[suit] = 0; }
       return cash + shares.reduce((sum, count, s) => sum + count * values[s], 0);
     });
-    const rival = Math.max(...wealth.filter((_, i) => i !== index));
-    const score = wealth[index] - (difficulty === 'relaxed' ? 0 : .5 * rival);
-    return { action, score };
+    return { action, score: utility(wealth) };
   });
 }
 
